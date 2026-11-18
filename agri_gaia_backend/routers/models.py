@@ -14,6 +14,7 @@ import io
 import datetime
 import json
 import logging
+import os
 import struct
 import numpy as np
 from io import BytesIO
@@ -58,6 +59,9 @@ logger = logging.getLogger("api-logger")
 ROOT_PATH = "/models"
 
 router = APIRouter(prefix=ROOT_PATH)
+
+# Subfolder of models/{id}/ holding the notebook the model was trained with.
+NOTEBOOK_PREFIX = "notebook"
 
 """
 Only needed as long as EDC has no persistent catalogue storage.
@@ -165,6 +169,7 @@ def create_model(
     description: str = Form(...),
     format: str = Form(...),
     dataset_id: Optional[int] = Form(None),
+    notebook: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
 ):
     validate_name(name)
@@ -183,6 +188,19 @@ def create_model(
         description=description,
         dataset_id=dataset_id,
     )
+
+    # The notebook that produced the model is supplementary: if storing it fails,
+    # the model is kept and only the error is logged.
+    if notebook is not None:
+        try:
+            persist_model_artifact(
+                user,
+                model,
+                f"{NOTEBOOK_PREFIX}/{os.path.basename(notebook.filename)}",
+                notebook.file.read(),
+            )
+        except HTTPException:
+            logger.exception("Storing the notebook of model %s failed", model.id)
 
     return model
 
@@ -518,6 +536,16 @@ def push_model_to_gitlab(
     push_files.extend(
         (f"{run_path}/{upload.filename}", upload.file.read()) for upload in files
     )
+    notebook_prefix = f"models/{model.id}/{NOTEBOOK_PREFIX}/"
+    for item in minio_api.get_all_objects(
+        model.bucket_name, prefix=notebook_prefix, token=user.minio_token
+    ):
+        notebook_data = minio_api.get_object(
+            model.bucket_name, object_name=item.object_name, token=user.minio_token
+        ).read()
+        push_files.append(
+            (f"{run_path}/{item.object_name[len(notebook_prefix):]}", notebook_data)
+        )
     if gitlab_ref.get("gitlab_commit_id"):
         push_files.append(
             (f"{run_path}/source_commit.txt", gitlab_ref["gitlab_commit_id"].encode())
