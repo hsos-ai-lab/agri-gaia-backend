@@ -12,7 +12,7 @@
 import base64
 import hashlib
 from pathlib import PurePosixPath
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import requests
@@ -32,7 +32,7 @@ def push_files_as_lfs_objects(
     branch: Optional[str],
     gitlab_token: str,
     files: List[Tuple[str, bytes]],
-) -> None:
+) -> Optional[Dict[str, str]]:
     """Uploads ``files`` as Git LFS-tracked files in the repository, in one push.
 
     ``files`` is a list of ``(remote_path, data)`` pairs. Mirrors the classic
@@ -44,9 +44,12 @@ def push_files_as_lfs_objects(
 
     If ``branch`` is not given (e.g. it wasn't recorded for a dataset imported
     before this was tracked), the project's default branch is used instead.
+
+    Returns the branch, the project's web URL and the ID and web URL of the
+    final commit, or None if there was nothing to push.
     """
     if not files:
-        return
+        return None
 
     gitlab_host = gitlab_api_url.rsplit("/api/v4", 1)[0]
     api_headers = {"PRIVATE-TOKEN": gitlab_token}
@@ -118,8 +121,8 @@ def push_files_as_lfs_objects(
                 )
             )
 
-    def commit(message: str, actions: list) -> None:
-        _checked(
+    def commit(message: str, actions: list) -> dict:
+        return _checked(
             requests.post(
                 f"{gitlab_api_url}/projects/{project_id}/repository/commits",
                 headers=api_headers,
@@ -129,7 +132,7 @@ def push_files_as_lfs_objects(
                     "actions": actions,
                 },
             )
-        )
+        ).json()
 
     # Store the pointers temporarily before marking their final paths as LFS-managed.
     create_actions = []
@@ -200,7 +203,14 @@ def push_files_as_lfs_objects(
         }
         for entry in entries
     ]
-    commit(
+    final_commit = commit(
         f"Add LFS file(s): {', '.join(entry['remote_path'] for entry in entries)}",
         move_actions,
     )
+
+    return {
+        "branch": branch,
+        "project_url": project["web_url"],
+        "commit_id": final_commit["id"],
+        "commit_url": final_commit["web_url"],
+    }

@@ -532,6 +532,7 @@ def push_model_to_gitlab(
     ).read()
 
     run_path = f"runs/{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    warnings = []
     push_files = [(f"{run_path}/{model.file_name}", model_data)]
     push_files.extend(
         (f"{run_path}/{upload.filename}", upload.file.read()) for upload in files
@@ -545,6 +546,11 @@ def push_model_to_gitlab(
         ).read()
         push_files.append(
             (f"{run_path}/{item.object_name[len(notebook_prefix):]}", notebook_data)
+        )
+    if not any(path.endswith(".ipynb") for path, _ in push_files):
+        warnings.append(
+            "No notebook is stored with this model. Register the model from "
+            "JupyterHub again to include the notebook it was trained with."
         )
     if gitlab_ref.get("gitlab_commit_id"):
         push_files.append(
@@ -565,9 +571,12 @@ def push_model_to_gitlab(
                 "Failed to fetch CVAT annotations for dataset %s — pushing without them",
                 dataset.id,
             )
+            warnings.append(
+                "Fetching the annotations from CVAT failed, so they were not pushed."
+            )
 
     try:
-        push_files_as_lfs_objects(
+        pushed = push_files_as_lfs_objects(
             gitlab_api_url=gitlab_ref["gitlab_api_url"],
             project_id=gitlab_ref["gitlab_project_id"],
             branch=gitlab_ref["gitlab_branch"],
@@ -579,7 +588,19 @@ def push_model_to_gitlab(
             status_code=502, detail=f"Pushing model to GitLab failed: {exc}"
         )
 
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "branch": pushed["branch"],
+        "commit_id": pushed["commit_id"],
+        "commit_url": pushed["commit_url"],
+        "folder": run_path,
+        "folder_url": f"{pushed['project_url']}/-/tree/{pushed['commit_id']}/{run_path}",
+        "files": [
+            {"path": path[len(run_path) + 1 :], "size": len(data)}
+            for path, data in push_files
+        ],
+        "warnings": warnings,
+    }
 
 
 # Deletes dataset from bucket on minio and all information in Fuseki
