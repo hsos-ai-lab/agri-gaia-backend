@@ -38,11 +38,6 @@ EXPLICIT_DEPENDENCIES = [
                 version={"4.6.0"},
                 url="https://github.com/apache/jena",
             ),
-            Dependency(
-                name="WebVOWL",
-                version={"1.1.6"},
-                url="https://github.com/VisualDataWeb/WebVOWL",
-            ),
         ],
     }
 ]
