@@ -2102,16 +2102,6 @@
           "key": "apache-2.0",
           "html_url": "http://choosealicense.com/licenses/apache-2.0/"
         }
-      },
-      {
-        "name": "WebVOWL",
-        "version": ["1.1.6"],
-        "url": "https://github.com/VisualDataWeb/WebVOWL",
-        "license": {
-          "name": "MIT License",
-          "key": "mit",
-          "html_url": "http://choosealicense.com/licenses/mit/"
-        }
       }
     ]
   }
