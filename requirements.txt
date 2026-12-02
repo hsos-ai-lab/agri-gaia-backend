@@ -36,6 +36,8 @@ matplotlib==3.9.4
 xmltodict~=1.0.4
 geoalchemy2==0.15.2
 fiftyone==1.14.1
+# fiftyone's strawberry-graphql 0.291 imports graphql.execution.ExecutionContext, which graphql-core 3.3 removed
+graphql-core==3.2.14
 pycocotools==2.0.10
 requests==2.33.0
 requirements-parser==0.11.0
