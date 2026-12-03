@@ -12,6 +12,8 @@
 import json
 import os
 import pytest
+import subprocess
+import time
 import uuid
 import zipfile
 
@@ -19,13 +21,14 @@ from io import BytesIO
 from starlette.status import (
     HTTP_200_OK,
     HTTP_201_CREATED,
+    HTTP_202_ACCEPTED,
     HTTP_204_NO_CONTENT,
     HTTP_400_BAD_REQUEST,
     HTTP_404_NOT_FOUND,
 )
 from sqlalchemy.orm import Session
 from fastapi.testclient import TestClient
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from agri_gaia_backend import schemas
 from agri_gaia_backend.db import dataset_api
@@ -361,3 +364,59 @@ class TestConvertLabels:
             os.remove(target)
         assert response.status_code == HTTP_200_OK, response.text
         assert not written
+
+
+def _wait_for_task(client: TestClient, response, seconds: float = 30) -> Dict:
+    path = urlparse(response.headers["Location"]).path
+    deadline = time.monotonic() + seconds
+    while True:
+        task = client.get(path).json()
+        if task["status"] in ("completed", "failed") or time.monotonic() > deadline:
+            return task
+        time.sleep(0.2)
+
+
+class TestAutoAnnotationUpload:
+    def test_upload_filename_cannot_choose_the_path(
+        self, authenticated_client: TestClient
+    ):
+        # Not a ZIP, so the task stops before nuctl would run.
+        target = f"/tmp/auto-annotation-probe-{uuid.uuid4().hex}.zip"
+        response = authenticated_client.post(
+            "/datasets/auto-annotation",
+            files={"auto_annotation_archive": (target, b"not a zip")},
+        )
+        assert response.status_code == HTTP_202_ACCEPTED, response.text
+        task = _wait_for_task(authenticated_client, response)
+        written = os.path.exists(target)
+        if written:
+            os.remove(target)
+        assert task["status"] == "failed", task
+        assert not written
+
+    def test_nuctl_runs_without_a_shell(
+        self, authenticated_client: TestClient, monkeypatch
+    ):
+        calls = []
+
+        def record(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return ""
+
+        # Records the commands instead of running them.
+        monkeypatch.setattr(subprocess, "check_output", record)
+        archive = BytesIO()
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("function.yaml", "")
+        name = "model; with spaces"
+        response = authenticated_client.post(
+            "/datasets/auto-annotation",
+            files={"auto_annotation_archive": (f"{name}.zip", archive.getvalue())},
+        )
+        assert response.status_code == HTTP_202_ACCEPTED, response.text
+        _wait_for_task(authenticated_client, response)
+        nuctl = [(cmd, kwargs) for cmd, kwargs in calls if "nuctl" in str(cmd)]
+        assert len(nuctl) == 2, calls
+        for cmd, kwargs in nuctl:
+            assert isinstance(cmd, list) and not kwargs.get("shell"), cmd
+        assert f"--path={name}" in nuctl[1][0]
