@@ -367,11 +367,15 @@ class TestConvertLabels:
 
 
 def _wait_for_task(client: TestClient, response, seconds: float = 30) -> Dict:
+    # Deletes the finished task, so test runs leave no task rows behind.
     path = urlparse(response.headers["Location"]).path
     deadline = time.monotonic() + seconds
     while True:
         task = client.get(path).json()
-        if task["status"] in ("completed", "failed") or time.monotonic() > deadline:
+        if task["status"] in ("completed", "failed"):
+            client.delete(path)
+            return task
+        if time.monotonic() > deadline:
             return task
         time.sleep(0.2)
 
