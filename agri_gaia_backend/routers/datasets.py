@@ -1080,9 +1080,9 @@ def create_auto_annotation_model(
     ) -> None:
         try:
             with tempfile.TemporaryDirectory() as tmp_dir:
-                auto_annotation_archive_filepath = os.path.join(
-                    tmp_dir, auto_annotation_archive.filename
-                )
+                # basename: the client controls the filename, and it is written below.
+                filename = os.path.basename(auto_annotation_archive.filename)
+                auto_annotation_archive_filepath = os.path.join(tmp_dir, filename)
                 with open(auto_annotation_archive_filepath, "wb") as fh:
                     auto_annotation_data = auto_annotation_archive.file.read()
                     fh.write(auto_annotation_data)
@@ -1090,28 +1090,35 @@ def create_auto_annotation_model(
                 with zipfile.ZipFile(auto_annotation_archive_filepath, "r") as zip:
                     zip.extractall(tmp_dir)
 
-                nuclio_create_project_cmd = (
-                    f"nuctl create project {NUCLIO_CVAT_PROJECT_NAME}"
-                )
+                # Argument lists without a shell: the archive name comes from the client.
+                nuclio_create_project_cmd = [
+                    "nuctl", "create", "project", NUCLIO_CVAT_PROJECT_NAME
+                ]
 
-                archive_dirname, _ = os.path.splitext(auto_annotation_archive.filename)
+                archive_dirname, _ = os.path.splitext(filename)
                 platform_config = json.dumps(
                     {"attributes": {"network": "agri_gaia_network"}}
                 )
 
-                nuclio_deploy_cmd = (
-                    f"nuctl deploy --project-name={NUCLIO_CVAT_PROJECT_NAME} "
-                    f"--path={archive_dirname} --platform=local "
-                    f"--platform-config='{platform_config}'"
-                )
+                nuclio_deploy_cmd = [
+                    "nuctl",
+                    "deploy",
+                    f"--project-name={NUCLIO_CVAT_PROJECT_NAME}",
+                    f"--path={archive_dirname}",
+                    "--platform=local",
+                    f"--platform-config={platform_config}",
+                ]
 
                 if gpu_available():
-                    nuclio_deploy_cmd += ' --resource-limit="nvidia.com/gpu=1" --triggers=\'{"myHttpTrigger": {"maxWorkers": 1}}\''
+                    nuclio_deploy_cmd += [
+                        "--resource-limit=nvidia.com/gpu=1",
+                        '--triggers={"myHttpTrigger": {"maxWorkers": 1}}',
+                    ]
 
                 for nuclio_cmd in (nuclio_create_project_cmd, nuclio_deploy_cmd):
-                    logger.info(f"Executing '{nuclio_deploy_cmd}'.")
+                    logger.info(f"Executing {nuclio_cmd}.")
                     subprocess.check_output(
-                        nuclio_cmd, universal_newlines=True, cwd=tmp_dir, shell=True
+                        nuclio_cmd, universal_newlines=True, cwd=tmp_dir
                     )
         except subprocess.CalledProcessError as e:
             error_msg = str(e.output)
