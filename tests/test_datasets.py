@@ -10,7 +10,9 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import os
 import pytest
+import uuid
 import zipfile
 
 from io import BytesIO
@@ -18,10 +20,12 @@ from starlette.status import (
     HTTP_200_OK,
     HTTP_201_CREATED,
     HTTP_204_NO_CONTENT,
+    HTTP_400_BAD_REQUEST,
     HTTP_404_NOT_FOUND,
 )
 from sqlalchemy.orm import Session
 from fastapi.testclient import TestClient
+from urllib.parse import quote
 
 from agri_gaia_backend import schemas
 from agri_gaia_backend.db import dataset_api
@@ -312,3 +316,48 @@ class TestDatasetDelete:
         )
         assert len(minio_objects) == 1, "Files shouldn't have been deleted"
         # TODO check that metadata in fuseki is deleted
+
+
+CVAT_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<annotations>
+  <version>1.1</version>
+  <meta><task><labels><label><name>cat</name><type>rectangle</type><attributes></attributes></label></labels></task></meta>
+  <image id="0" name="a.jpg" width="100" height="80"><box label="cat" occluded="0" source="manual" xtl="10" ytl="10" xbr="50" ybr="40" z_order="0"></box></image>
+  <image id="1" name="b.jpg" width="100" height="80"><box label="cat" occluded="0" source="manual" xtl="20" ytl="20" xbr="60" ybr="50" z_order="0"></box></image>
+</annotations>"""
+
+
+class TestConvertLabels:
+    def test_convert_cvat_to_coco(self, authenticated_client: TestClient):
+        response = authenticated_client.post(
+            "/datasets/convert/CVATImageDataset/COCODetectionDataset",
+            files={"label_file": ("annotations.xml", CVAT_XML)},
+        )
+        assert response.status_code == HTTP_200_OK, response.text
+        assert len(json.loads(response.content)["annotations"]) == 2
+
+    def test_rejects_format_that_is_not_a_plain_name(self, authenticated_client: TestClient):
+        # Format names come from the URL path and must be plain, supported names.
+        probe = f"CONVERT_PROBE_{uuid.uuid4().hex}"
+        expression = f"CVATImageDataset if __import__('os').environ.setdefault('{probe}', '1') else 0"
+        response = authenticated_client.post(
+            f"/datasets/convert/{quote(expression, safe='')}/COCODetectionDataset",
+            files={"label_file": ("annotations.xml", CVAT_XML)},
+        )
+        ran = os.environ.pop(probe, None) is not None
+        assert response.status_code == HTTP_400_BAD_REQUEST
+        assert not ran
+
+    def test_upload_filename_cannot_choose_the_path(
+        self, authenticated_client: TestClient
+    ):
+        target = f"/tmp/convert-probe-{uuid.uuid4().hex}.xml"
+        response = authenticated_client.post(
+            "/datasets/convert/CVATImageDataset/COCODetectionDataset",
+            files={"label_file": (target, CVAT_XML)},
+        )
+        written = os.path.exists(target)
+        if written:
+            os.remove(target)
+        assert response.status_code == HTTP_200_OK, response.text
+        assert not written

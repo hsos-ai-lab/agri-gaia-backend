@@ -915,20 +915,23 @@ def annotate_dataset(request: Request, dataset_id: int, db: Session = Depends(ge
     return dataset
 
 
+# Also the allowlist for convert_labels: its format names come from the URL path.
+SUPPORTED_CONVERSIONS = {
+    "COCODetectionDataset",
+    "CVATImageDataset",
+    "YOLOv5Dataset",
+}
+
+
 @router.get("/convert/formats")
 def get_conversion_label_formats() -> List[str]:
     """
     TODO
     """
-    supported_conversions = {
-        "COCODetectionDataset",
-        "CVATImageDataset",
-        "YOLOv5Dataset",
-    }
     return [
         elem[0]
         for elem in inspect.getmembers(sys.modules["fiftyone.types"], inspect.isclass)
-        if elem[0] in supported_conversions
+        if elem[0] in SUPPORTED_CONVERSIONS
     ]
 
 
@@ -945,7 +948,9 @@ def convert_labels(
     def import_labels(
         tmp_dir: str, label_file: UploadFile, input_type: fo.types
     ) -> fo.Dataset:
-        _, ext = os.path.splitext(label_file.filename)
+        # basename: the client controls the filename, and it is written below.
+        filename = os.path.basename(label_file.filename)
+        _, ext = os.path.splitext(filename)
 
         if input_type == fo.types.YOLOv5Dataset and ext != ".zip":
             raise RuntimeError(
@@ -955,7 +960,7 @@ def convert_labels(
         input_dir = os.path.join(tmp_dir, "input")
         mkdir(input_dir)
 
-        labels_path = os.path.join(input_dir, label_file.filename)
+        labels_path = os.path.join(input_dir, filename)
 
         with open(labels_path, "wb") as fh:
             label_data = label_file.file.read()
@@ -1073,9 +1078,16 @@ def convert_labels(
             export_media=False,
         )
 
+    if {input_format, output_format} - SUPPORTED_CONVERSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported label format. Supported: "
+            + ", ".join(sorted(SUPPORTED_CONVERSIONS)),
+        )
+
     try:
-        input_type = eval(f"fo.types.{input_format}")
-        output_type = eval(f"fo.types.{output_format}")
+        input_type = getattr(fo.types, input_format)
+        output_type = getattr(fo.types, output_format)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             labels = import_labels(tmp_dir, label_file, input_type)
