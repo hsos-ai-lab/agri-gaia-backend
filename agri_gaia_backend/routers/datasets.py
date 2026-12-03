@@ -945,7 +945,8 @@ def convert_labels(
                 # With COCO, only labels of type "detections" are read by default.
                 from_dir_args["label_types"] = ("detections", "segmentations")
             elif input_type == fo.types.CVATImageDataset:
-                labels = xmltodict.parse(labels)
+                # force_list: with a single <image>, xmltodict returns a dict, not a list.
+                labels = xmltodict.parse(labels, force_list=("image",))
                 images = labels["annotations"]["image"]
                 image_paths = [image["@name"] for image in images]
 
@@ -973,14 +974,24 @@ def convert_labels(
         #    if field_name in {"detections", "segmentations", "polylines", "keypoints"}
         # ]
 
+        # YOLOv5 input lands in fiftyone's default field, so it is not checked here.
+        if input_type != fo.types.YOLOv5Dataset and not any(
+            labels.get_field(field) is not None for field in ("detections", "polylines")
+        ):
+            raise RuntimeError(
+                "The label file contains no bounding boxes or polygons to convert. "
+                "Image-level tags (classification) cannot be converted to these formats."
+            )
+
         exported_label_fields = None
         if output_type == fo.types.YOLOv5Dataset:
             if labels.get_field("detections") is not None:
                 exported_label_fields = "detections"
         else:
             if input_type == fo.types.COCODetectionDataset:
+                exported_label_fields = []
                 if labels.get_field("detections") is not None:
-                    exported_label_fields = ["detections"]
+                    exported_label_fields.append("detections")
                 # With COCO, "segmentations" have to be manually converted to polylines.
                 if labels.get_field("segmentations") is not None:
                     foul.instances_to_polylines(

@@ -326,6 +326,21 @@ CVAT_XML = b"""<?xml version="1.0" encoding="utf-8"?>
   <image id="1" name="b.jpg" width="100" height="80"><box label="cat" occluded="0" source="manual" xtl="20" ytl="20" xbr="60" ybr="50" z_order="0"></box></image>
 </annotations>"""
 
+CVAT_XML_ONE_IMAGE = b"""<?xml version="1.0" encoding="utf-8"?>
+<annotations>
+  <version>1.1</version>
+  <meta><task><labels><label><name>cat</name><type>rectangle</type><attributes></attributes></label></labels></task></meta>
+  <image id="0" name="a.jpg" width="100" height="80"><box label="cat" occluded="0" source="manual" xtl="10" ytl="10" xbr="50" ybr="40" z_order="0"></box></image>
+</annotations>"""
+
+CVAT_XML_TAGS_ONLY = b"""<?xml version="1.0" encoding="utf-8"?>
+<annotations>
+  <version>1.1</version>
+  <meta><task><labels><label><name>cat</name><type>tag</type><attributes></attributes></label></labels></task></meta>
+  <image id="0" name="a.jpg" width="100" height="80"><tag label="cat" source="manual"></tag></image>
+  <image id="1" name="b.jpg" width="100" height="80"><tag label="cat" source="manual"></tag></image>
+</annotations>"""
+
 
 class TestConvertLabels:
     def test_convert_cvat_to_coco(self, authenticated_client: TestClient):
@@ -335,6 +350,25 @@ class TestConvertLabels:
         )
         assert response.status_code == HTTP_200_OK, response.text
         assert len(json.loads(response.content)["annotations"]) == 2
+
+    def test_convert_cvat_with_a_single_image(self, authenticated_client: TestClient):
+        response = authenticated_client.post(
+            "/datasets/convert/CVATImageDataset/COCODetectionDataset",
+            files={"label_file": ("annotations.xml", CVAT_XML_ONE_IMAGE)},
+        )
+        assert response.status_code == HTTP_200_OK, response.text
+        assert len(json.loads(response.content)["annotations"]) == 1
+
+    @pytest.mark.parametrize("output_format", ["COCODetectionDataset", "YOLOv5Dataset"])
+    def test_tags_only_gives_a_clear_error(
+        self, authenticated_client: TestClient, output_format: str
+    ):
+        response = authenticated_client.post(
+            f"/datasets/convert/CVATImageDataset/{output_format}",
+            files={"label_file": ("annotations.xml", CVAT_XML_TAGS_ONLY)},
+        )
+        assert response.status_code == HTTP_400_BAD_REQUEST
+        assert "no bounding boxes or polygons" in response.json()["detail"]
 
     def test_rejects_format_that_is_not_a_plain_name(self, authenticated_client: TestClient):
         # Format names come from the URL path and must be plain, supported names.
