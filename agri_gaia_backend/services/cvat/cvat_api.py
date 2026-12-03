@@ -78,8 +78,9 @@ def rest_user_create(
 ) -> Dict:
     cvat_server = get_docker_container_fuzzy("cvat_server")
     if cvat_server is not None:
+        # Argument list without a shell: the names and email come from the user's profile.
         cvat_server.exec_run(
-            f"/bin/bash -c '/create-user.sh {username} {email} {password} {first_name} {last_name}'"
+            ["/create-user.sh", username, email, password, first_name, last_name]
         )
         return {
             "username": username,
