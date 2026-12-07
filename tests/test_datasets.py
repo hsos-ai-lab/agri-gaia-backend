@@ -10,18 +10,25 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import os
 import pytest
+import subprocess
+import time
+import uuid
 import zipfile
 
 from io import BytesIO
 from starlette.status import (
     HTTP_200_OK,
     HTTP_201_CREATED,
+    HTTP_202_ACCEPTED,
     HTTP_204_NO_CONTENT,
+    HTTP_400_BAD_REQUEST,
     HTTP_404_NOT_FOUND,
 )
 from sqlalchemy.orm import Session
 from fastapi.testclient import TestClient
+from urllib.parse import quote, urlparse
 
 from agri_gaia_backend import schemas
 from agri_gaia_backend.db import dataset_api
@@ -312,3 +319,108 @@ class TestDatasetDelete:
         )
         assert len(minio_objects) == 1, "Files shouldn't have been deleted"
         # TODO check that metadata in fuseki is deleted
+
+
+CVAT_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<annotations>
+  <version>1.1</version>
+  <meta><task><labels><label><name>cat</name><type>rectangle</type><attributes></attributes></label></labels></task></meta>
+  <image id="0" name="a.jpg" width="100" height="80"><box label="cat" occluded="0" source="manual" xtl="10" ytl="10" xbr="50" ybr="40" z_order="0"></box></image>
+  <image id="1" name="b.jpg" width="100" height="80"><box label="cat" occluded="0" source="manual" xtl="20" ytl="20" xbr="60" ybr="50" z_order="0"></box></image>
+</annotations>"""
+
+
+class TestConvertLabels:
+    def test_convert_cvat_to_coco(self, authenticated_client: TestClient):
+        response = authenticated_client.post(
+            "/datasets/convert/CVATImageDataset/COCODetectionDataset",
+            files={"label_file": ("annotations.xml", CVAT_XML)},
+        )
+        assert response.status_code == HTTP_200_OK, response.text
+        assert len(json.loads(response.content)["annotations"]) == 2
+
+    def test_rejects_format_that_is_not_a_plain_name(self, authenticated_client: TestClient):
+        # Format names come from the URL path and must be plain, supported names.
+        probe = f"CONVERT_PROBE_{uuid.uuid4().hex}"
+        expression = f"CVATImageDataset if __import__('os').environ.setdefault('{probe}', '1') else 0"
+        response = authenticated_client.post(
+            f"/datasets/convert/{quote(expression, safe='')}/COCODetectionDataset",
+            files={"label_file": ("annotations.xml", CVAT_XML)},
+        )
+        ran = os.environ.pop(probe, None) is not None
+        assert response.status_code == HTTP_400_BAD_REQUEST
+        assert not ran
+
+    def test_upload_filename_cannot_choose_the_path(
+        self, authenticated_client: TestClient
+    ):
+        target = f"/tmp/convert-probe-{uuid.uuid4().hex}.xml"
+        response = authenticated_client.post(
+            "/datasets/convert/CVATImageDataset/COCODetectionDataset",
+            files={"label_file": (target, CVAT_XML)},
+        )
+        written = os.path.exists(target)
+        if written:
+            os.remove(target)
+        assert response.status_code == HTTP_200_OK, response.text
+        assert not written
+
+
+def _wait_for_task(client: TestClient, response, seconds: float = 30) -> Dict:
+    # Deletes the finished task, so test runs leave no task rows behind.
+    path = urlparse(response.headers["Location"]).path
+    deadline = time.monotonic() + seconds
+    while True:
+        task = client.get(path).json()
+        if task["status"] in ("completed", "failed"):
+            client.delete(path)
+            return task
+        if time.monotonic() > deadline:
+            return task
+        time.sleep(0.2)
+
+
+class TestAutoAnnotationUpload:
+    def test_upload_filename_cannot_choose_the_path(
+        self, authenticated_client: TestClient
+    ):
+        # Not a ZIP, so the task stops before nuctl would run.
+        target = f"/tmp/auto-annotation-probe-{uuid.uuid4().hex}.zip"
+        response = authenticated_client.post(
+            "/datasets/auto-annotation",
+            files={"auto_annotation_archive": (target, b"not a zip")},
+        )
+        assert response.status_code == HTTP_202_ACCEPTED, response.text
+        task = _wait_for_task(authenticated_client, response)
+        written = os.path.exists(target)
+        if written:
+            os.remove(target)
+        assert task["status"] == "failed", task
+        assert not written
+
+    def test_nuctl_runs_without_a_shell(
+        self, authenticated_client: TestClient, monkeypatch
+    ):
+        calls = []
+
+        def record(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return ""
+
+        # Records the commands instead of running them.
+        monkeypatch.setattr(subprocess, "check_output", record)
+        archive = BytesIO()
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("function.yaml", "")
+        name = "model; with spaces"
+        response = authenticated_client.post(
+            "/datasets/auto-annotation",
+            files={"auto_annotation_archive": (f"{name}.zip", archive.getvalue())},
+        )
+        assert response.status_code == HTTP_202_ACCEPTED, response.text
+        _wait_for_task(authenticated_client, response)
+        nuctl = [(cmd, kwargs) for cmd, kwargs in calls if "nuctl" in str(cmd)]
+        assert len(nuctl) == 2, calls
+        for cmd, kwargs in nuctl:
+            assert isinstance(cmd, list) and not kwargs.get("shell"), cmd
+        assert f"--path={name}" in nuctl[1][0]
