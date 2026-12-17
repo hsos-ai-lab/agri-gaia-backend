@@ -14,6 +14,7 @@ import io
 import datetime
 import json
 import logging
+import os
 import struct
 import numpy as np
 from io import BytesIO
@@ -26,12 +27,17 @@ from agri_gaia_backend.db import dataset_api as dataset_sql_api
 from agri_gaia_backend.db import models
 from agri_gaia_backend.routers import common
 from agri_gaia_backend.routers.common import check_exists, get_db
+from agri_gaia_backend.routers.datasets import update_annotations_from_cvat
 from agri_gaia_backend.schemas.keycloak_user import KeycloakUser
 from agri_gaia_backend.schemas.model import Model, ModelPatch
 from agri_gaia_backend.services import minio_api
 from agri_gaia_backend.services.edc.connector import (
     create_catalog_entry_model,
     delete_catalog_entry_model,
+)
+from agri_gaia_backend.services.gitlab.lfs import push_files_as_lfs_objects
+from agri_gaia_backend.services.graph.sparql_operations import (
+    datasets as sparql_datasets_api,
 )
 from agri_gaia_backend.services.graph.sparql_operations import (
     models as sparql_models_api,
@@ -53,6 +59,9 @@ logger = logging.getLogger("api-logger")
 ROOT_PATH = "/models"
 
 router = APIRouter(prefix=ROOT_PATH)
+
+# Subfolder of models/{id}/ holding the notebook the model was trained with.
+NOTEBOOK_PREFIX = "notebook"
 
 """
 Only needed as long as EDC has no persistent catalogue storage.
@@ -159,6 +168,8 @@ def create_model(
     labels: Optional[List[str]] = Form(None),
     description: str = Form(...),
     format: str = Form(...),
+    dataset_id: Optional[int] = Form(None),
+    notebook: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
 ):
     validate_name(name)
@@ -175,7 +186,21 @@ def create_model(
         format=format,
         labels=labels,
         description=description,
+        dataset_id=dataset_id,
     )
+
+    # The notebook that produced the model is supplementary: if storing it fails,
+    # the model is kept and only the error is logged.
+    if notebook is not None:
+        try:
+            persist_model_artifact(
+                user,
+                model,
+                f"{NOTEBOOK_PREFIX}/{os.path.basename(notebook.filename)}",
+                notebook.file.read(),
+            )
+        except HTTPException:
+            logger.exception("Storing the notebook of model %s failed", model.id)
 
     return model
 
@@ -189,9 +214,10 @@ def persist_model(
     format: str,
     labels: Optional[List[str]] = None,
     description: Optional[str] = None,
+    dataset_id: Optional[int] = None,
 ) -> Model:
     created_model = create_initial_entry_postgres(
-        db=db, user=user, name=name, filename=filename, format=format
+        db=db, user=user, name=name, filename=filename, format=format, dataset_id=dataset_id
     )
     fuseki_id: Optional[str] = None
     if description is not None:
@@ -252,7 +278,12 @@ def persist_model_artifact(
 
 
 def create_initial_entry_postgres(
-    db: Session, user: KeycloakUser, name: str, filename: str, format: str
+    db: Session,
+    user: KeycloakUser,
+    name: str,
+    filename: str,
+    format: str,
+    dataset_id: Optional[int] = None,
 ):
     try:
         # Replace model name by name(2), (3)... if name already exist
@@ -271,6 +302,7 @@ def create_initial_entry_postgres(
             bucket_name=user.minio_bucket_name,
             file_size=None,
             file_name=filename,
+            dataset_id=dataset_id,
         )
 
         return created_model
@@ -469,6 +501,106 @@ def _remove_zip(model: Model, token):
 
 def _remove_catalog_entry(model: Model):
     delete_catalog_entry_model(model)
+
+
+@router.post("/{model_id}/push-to-gitlab")
+def push_model_to_gitlab(
+    request: Request,
+    model_id: int,
+    gitlab_token: str = Form(...),
+    files: List[UploadFile] = File(default=[]),
+    db: Session = Depends(get_db),
+):
+    user: KeycloakUser = request.user
+    model = check_exists(sql_api.get_model(db, model_id))
+    if model.dataset_id is None:
+        raise HTTPException(status_code=400, detail="Model has no linked dataset.")
+
+    dataset = check_exists(dataset_sql_api.get_dataset(db, model.dataset_id))
+    gitlab_ref = sparql_datasets_api.get_gitlab_reference(
+        MINIO_ENDPOINT, dataset.bucket_name, dataset.id
+    )
+    if not gitlab_ref:
+        raise HTTPException(
+            status_code=400, detail="Linked dataset has no GitLab reference."
+        )
+
+    _validate_parameters(model.bucket_name, user.minio_token)
+    model_filepath = f"models/{model.id}/{model.file_name}"
+    model_data = minio_api.get_object(
+        model.bucket_name, object_name=model_filepath, token=user.minio_token
+    ).read()
+
+    run_path = f"runs/{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    warnings = []
+    push_files = [(f"{run_path}/{model.file_name}", model_data)]
+    push_files.extend(
+        (f"{run_path}/{upload.filename}", upload.file.read()) for upload in files
+    )
+    notebook_prefix = f"models/{model.id}/{NOTEBOOK_PREFIX}/"
+    for item in minio_api.get_all_objects(
+        model.bucket_name, prefix=notebook_prefix, token=user.minio_token
+    ):
+        notebook_data = minio_api.get_object(
+            model.bucket_name, object_name=item.object_name, token=user.minio_token
+        ).read()
+        push_files.append(
+            (f"{run_path}/{item.object_name[len(notebook_prefix):]}", notebook_data)
+        )
+    if not any(path.endswith(".ipynb") for path, _ in push_files):
+        warnings.append(
+            "No notebook is stored with this model. Register the model from "
+            "JupyterHub again to include the notebook it was trained with."
+        )
+    if gitlab_ref.get("gitlab_commit_id"):
+        push_files.append(
+            (f"{run_path}/source_commit.txt", gitlab_ref["gitlab_commit_id"].encode())
+        )
+
+    if dataset.annotation_task_id is not None:
+        try:
+            update_annotations_from_cvat(dataset, user.minio_token)
+            annotations_data = minio_api.get_object(
+                dataset.bucket_name,
+                object_name=f"datasets/{dataset.id}/annotations/annotations.xml",
+                token=user.minio_token,
+            ).read()
+            push_files.append((f"{run_path}/annotations.xml", annotations_data))
+        except Exception:
+            logger.exception(
+                "Failed to fetch CVAT annotations for dataset %s — pushing without them",
+                dataset.id,
+            )
+            warnings.append(
+                "Fetching the annotations from CVAT failed, so they were not pushed."
+            )
+
+    try:
+        pushed = push_files_as_lfs_objects(
+            gitlab_api_url=gitlab_ref["gitlab_api_url"],
+            project_id=gitlab_ref["gitlab_project_id"],
+            branch=gitlab_ref["gitlab_branch"],
+            gitlab_token=gitlab_token,
+            files=push_files,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Pushing model to GitLab failed: {exc}"
+        )
+
+    return {
+        "status": "ok",
+        "branch": pushed["branch"],
+        "commit_id": pushed["commit_id"],
+        "commit_url": pushed["commit_url"],
+        "folder": run_path,
+        "folder_url": f"{pushed['project_url']}/-/tree/{pushed['commit_id']}/{run_path}",
+        "files": [
+            {"path": path[len(run_path) + 1 :], "size": len(data)}
+            for path, data in push_files
+        ],
+        "warnings": warnings,
+    }
 
 
 # Deletes dataset from bucket on minio and all information in Fuseki

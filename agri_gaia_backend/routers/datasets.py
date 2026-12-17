@@ -31,6 +31,7 @@ import io
 from PIL import Image
 
 from agri_gaia_backend.db import dataset_api as sql_api
+from agri_gaia_backend.db import model_api as model_sql_api
 from agri_gaia_backend.routers import common
 from agri_gaia_backend.routers.agrovoc import check_keyword
 from agri_gaia_backend.routers.common import (
@@ -105,6 +106,21 @@ async def startup():
         logger.info("triton bucket created")
 
 
+def _attach_gitlab_reference(dataset):
+    gitlab_ref = sparql_datasets_api.get_gitlab_reference(
+        MINIO_ENDPOINT, dataset.bucket_name, dataset.id
+    )
+    dataset.gitlab_project_id = gitlab_ref["gitlab_project_id"] if gitlab_ref else None
+    dataset.gitlab_api_url = gitlab_ref["gitlab_api_url"] if gitlab_ref else None
+    return dataset
+
+
+def _attach_referencing_models(datasets, model_names_by_dataset_id):
+    for dataset in datasets:
+        dataset.referencing_model_names = model_names_by_dataset_id.get(dataset.id, [])
+    return datasets
+
+
 @router.get("", response_model=List[Dataset])
 def get_all_datasets(skip: int = 0, limit: int = 10000, db: Session = Depends(get_db)):
     """
@@ -118,7 +134,13 @@ def get_all_datasets(skip: int = 0, limit: int = 10000, db: Session = Depends(ge
     Returns:
         A list of all datasets, which are stored by the plattform.
     """
-    return sql_api.get_datasets(db, skip=skip, limit=limit)
+    datasets = [
+        _attach_gitlab_reference(dataset)
+        for dataset in sql_api.get_datasets(db, skip=skip, limit=limit)
+    ]
+    return _attach_referencing_models(
+        datasets, model_sql_api.get_model_names_by_dataset_id(db)
+    )
 
 
 @router.get("/keyword")
@@ -176,7 +198,41 @@ def get_dataset(dataset_id: int, db: Session = Depends(get_db)):
     Raises:
         HTTPException: No dataset is found for the given ID.
     """
-    return check_exists(sql_api.get_dataset(db, dataset_id))
+    dataset = _attach_gitlab_reference(check_exists(sql_api.get_dataset(db, dataset_id)))
+    _attach_referencing_models(
+        [dataset], model_sql_api.get_model_names_by_dataset_id(db, dataset_id)
+    )
+    return dataset
+
+
+@router.get("/{dataset_id}/ro-crate/files")
+def get_dataset_ro_crate_files(dataset_id: int, db: Session = Depends(get_db)):
+    """
+    Fetches per-file metadata from the RO-Crate a dataset was imported with.
+
+    Args:
+        dataset_id: The ID of the dataset.
+        db: Database Session. Created automatically.
+
+    Returns:
+        One entry per file, with its path relative to the dataset root, the
+        sample it was taken from and that sample's characteristics (e.g.
+        "Infection Label"), and the parameter values of the process that
+        produced it (e.g. "Latitude", "Date and Time").
+
+    Raises:
+        HTTPException: No dataset is found for the given ID, or it has no
+            stored RO-Crate metadata (i.e. it wasn't imported from an ARC).
+    """
+    dataset = check_exists(sql_api.get_dataset(db, dataset_id))
+    files = sparql_datasets_api.get_ro_crate_file_metadata(
+        MINIO_ENDPOINT, dataset.bucket_name, dataset.id
+    )
+    if not files:
+        raise HTTPException(
+            status_code=404, detail="No RO-Crate metadata stored for this dataset."
+        )
+    return files
 
 
 @router.get("/{dataset_id}/download")
@@ -757,6 +813,13 @@ def delete_dataset(
     if user.username != dataset.owner:
         raise HTTPException(
             status_code=403, detail="Only the owner can delete datasets."
+        )
+
+    model_names = model_sql_api.get_model_names_by_dataset_id(db, dataset_id).get(dataset_id)
+    if model_names:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Dataset is used by model(s) {', '.join(model_names)}. Delete those models first.",
         )
 
     _validate_parameters(dataset.bucket_name, user.minio_token)

@@ -10,6 +10,7 @@
 # SPDX-License-Identifier: MIT
 
 import os
+from urllib.parse import quote, urljoin
 
 from rdflib.namespace import RDF, DCTERMS, XSD, PROV
 from rdflib import Namespace, Graph, Literal, URIRef, OWL, BNode, DCAT
@@ -89,6 +90,149 @@ def get_description_for_dataset(dataset_id):
     return description
 
 
+def add_gitlab_reference(
+    minio_server, bucket, dataset_id, project_id, gitlab_api_url, branch, commit_id
+):
+    """Adds GitLab source-repository triples for a dataset into the shared 'ds' graph."""
+    id_string = "https://" + minio_server + "/" + bucket + "/datasets/" + str(dataset_id)
+    subject = URIRef(id_string + "#_Dataset")
+
+    platform_ns = Namespace("http://w3id.org/agri-gaia-x/platform#")
+    graph = Graph()
+    graph.bind("platform", platform_ns)
+    graph.add((subject, platform_ns.gitlabProjectId, Literal(project_id)))
+    graph.add(
+        (subject, platform_ns.gitlabApiUrl, Literal(gitlab_api_url, datatype=XSD.anyURI))
+    )
+    graph.add((subject, platform_ns.gitlabBranch, Literal(branch)))
+    graph.add((subject, platform_ns.gitlabCommitId, Literal(commit_id)))
+    return util.store_graph(graph)
+
+
+def get_gitlab_reference(minio_server, bucket, dataset_id):
+    """Retrieves the GitLab project_id/api_url/branch/commit_id triples for a dataset, or None if absent."""
+    id_string = "https://" + minio_server + "/" + bucket + "/datasets/" + str(dataset_id)
+    subject = id_string + "#_Dataset"
+
+    query = f"""
+        PREFIX platform: <http://w3id.org/agri-gaia-x/platform#>
+        SELECT ?projectId ?apiUrl ?branch ?commitId WHERE {{
+            OPTIONAL {{ <{subject}> platform:gitlabProjectId ?projectId }}
+            OPTIONAL {{ <{subject}> platform:gitlabApiUrl ?apiUrl }}
+            OPTIONAL {{ <{subject}> platform:gitlabBranch ?branch }}
+            OPTIONAL {{ <{subject}> platform:gitlabCommitId ?commitId }}
+        }}
+    """
+    bindings = util.send_query(SPARQL_QUERY_ENDPOINT, query)["results"]["bindings"]
+    if not bindings:
+        return None
+
+    row = bindings[0]
+    project_id = row.get("projectId", {}).get("value")
+    api_url = row.get("apiUrl", {}).get("value")
+    branch = row.get("branch", {}).get("value")
+    commit_id = row.get("commitId", {}).get("value")
+    if not project_id and not api_url:
+        return None
+
+    return {
+        "gitlab_project_id": project_id,
+        "gitlab_api_url": api_url,
+        "gitlab_branch": branch,
+        "gitlab_commit_id": commit_id,
+    }
+
+
+def store_ro_crate(minio_server, bucket, dataset_id, ro_crate: dict):
+    """Stores an imported RO-Crate's JSON-LD as its own named graph in the persistent 'ds' dataset."""
+    id_string = "https://" + minio_server + "/" + bucket + "/datasets/" + str(dataset_id)
+
+    # RO-Crates identify their entities with relative IDs ("./", "#Process_1",
+    # "assays/x.jpeg"). Left to Fuseki, these are resolved against the upload
+    # URL, whose ?graph=...#_ROCrate turns "#Process_1" into an IRI with two
+    # fragments, and Jena silently drops every such entity. Resolve them against
+    # the dataset itself instead (so files map to their MinIO paths), up front,
+    # since Jena also decodes "%20" while resolving relative IRIs, which drops
+    # files with spaces in their names.
+    base = id_string + "/"
+    context = ro_crate.get("@context", [])
+    if not isinstance(context, list):
+        context = [context]
+    crate = {
+        **ro_crate,
+        "@context": [*context, {"@base": base}],
+        "@graph": _absolute_ids(ro_crate.get("@graph", []), base),
+    }
+
+    response = util.store_json(json.dumps(crate), graph=id_string + "#_ROCrate")
+    response.raise_for_status()
+
+
+def _absolute_ids(value, base):
+    """Resolves every "@id" against ``base`` and percent-encodes characters
+    that aren't valid in IRIs (e.g. spaces in file names). Entities and
+    references to them change alike, so links survive; files keep their real
+    path in "name"."""
+    if isinstance(value, list):
+        return [_absolute_ids(item, base) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (
+                quote(urljoin(base, item), safe="/:#?&=@!$'()*+,;~%[]")
+                if key == "@id" and isinstance(item, str) and not item.startswith("_:")
+                else _absolute_ids(item, base)
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
+def get_ro_crate_file_metadata(minio_server, bucket, dataset_id):
+    """Returns per-file metadata from a dataset's stored RO-Crate, keyed by the file's path.
+
+    For every file that is the result of an (ISA/ARC) LabProcess, collects the
+    characteristics of the sample the process was applied to (e.g. "Infection
+    Label") and the parameter values of the process itself (e.g. GPS position).
+    """
+    id_string = "https://" + minio_server + "/" + bucket + "/datasets/" + str(dataset_id)
+    query = f"""
+        PREFIX schema: <http://schema.org/>
+        PREFIX bioschemas: <https://bioschemas.org/properties/>
+        SELECT ?path ?sample ?kind ?name ?value WHERE {{
+            GRAPH <{id_string}#_ROCrate> {{
+                ?process schema:result ?file .
+                ?file a schema:MediaObject ;
+                      schema:name ?path .
+                OPTIONAL {{ ?process schema:object/schema:name ?sample }}
+                {{
+                    ?process schema:object/schema:additionalProperty ?pv .
+                    BIND("characteristic" AS ?kind)
+                }} UNION {{
+                    ?process bioschemas:parameterValue ?pv .
+                    BIND("parameter" AS ?kind)
+                }}
+                ?pv schema:name ?name .
+                OPTIONAL {{ ?pv schema:value ?value }}
+            }}
+        }}
+    """
+    bindings = util.send_query(SPARQL_QUERY_ENDPOINT, query)["results"]["bindings"]
+
+    files = {}
+    for row in bindings:
+        path = row["path"]["value"]
+        entry = files.setdefault(
+            path,
+            {"path": path, "sample": None, "characteristics": {}, "parameters": {}},
+        )
+        if "sample" in row:
+            entry["sample"] = row["sample"]["value"]
+        section = "characteristics" if row["kind"]["value"] == "characteristic" else "parameters"
+        entry[section][row["name"]["value"]] = row.get("value", {}).get("value")
+
+    return list(files.values())
+
+
 def get_metadata_information(dataset_id):
     query = f"""Select ?sub ?pred ?obj WHERE {{
         ?sub ?pred ?obj
@@ -103,8 +247,11 @@ def delete_dataset(dataset_id):
     dataset_id_splitted = dataset_id.split("#")
     dataset_id_splitted[-1] = "_Distribution"
     distribution_id = "#".join(dataset_id_splitted)
+    dataset_id_splitted[-1] = "_ROCrate"
+    ro_crate_graph = "#".join(dataset_id_splitted)
 
     query = f"""
+        DROP SILENT GRAPH <{ro_crate_graph}> ;
         DELETE{{  ?id ?p ?o }}
             WHERE{{   
                 {{
@@ -151,6 +298,43 @@ def get_default_graph(minio_server, bucket, dataset_name, dataset_id):
     graph.add((datasetid, dcat.distribution, distributionid))
     graph.add((distributionid, dcat.accessURL, accessURL))
     return graph, id_string
+
+
+def create_graph_for_import(
+    minio_server: str,
+    bucket: str,
+    dataset_name: str,
+    dataset_id: int,
+    description: str,
+    dataset_type: str,
+):
+    """
+    Returns a default graph for an imported dataset (e.g. from an ARC RO-Crate),
+    for which no pre-resolved keyword/location concepts are available.
+
+    Args:
+        minio_server: The location of the MinIO instance.
+        bucket: The bucket, where the dataset is stored.
+        dataset_name: The dataset title (e.g. the RO-Crate root node's ``name``).
+        dataset_id: The Dataset ID.
+        description: The dataset description, if any.
+        dataset_type: The dataset type.
+
+    Returns:
+        A tuple of the graph object and the dataset's URIRef.
+    """
+    graph, id_string = get_default_graph(minio_server, bucket, dataset_name, dataset_id)
+    dcat = Namespace("http://www.w3.org/ns/dcat#")
+    datasetid = URIRef(id_string + "#_Dataset")
+
+    if description:
+        graph.add((datasetid, dcat.description, Literal(description)))
+
+    agri_gaia = Namespace("http://w3id.org/agri-gaia-x/asset#")
+    graph.bind("agri_gaia", agri_gaia)
+    graph.add((datasetid, RDF.type, getattr(agri_gaia, dataset_type)))
+
+    return graph, datasetid
 
 
 def create_graph(
